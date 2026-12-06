@@ -1,5 +1,6 @@
 from selenium import webdriver
-from selenium.webdriver.common.keys import Keys
+from selenium.webdriver.common.action_chains import ActionChains
+from selenium.common.exceptions import StaleElementReferenceException
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
@@ -152,16 +153,20 @@ def matches_finder():
                 pass
             else:
                 temp = {}
-                home_team = (
-                    current_match.find("div", class_="event__homeParticipant")
-                    .get_text()
-                    .strip()
+                home_element = current_match.find(
+                    "div", class_="event__homeParticipant"
+                ) or current_match.find(
+                    "div", class_="event__participant--home"
                 )
-                away_team = (
-                    current_match.find("div", class_="event__awayParticipant")
-                    .get_text()
-                    .strip()
+
+                away_element = current_match.find(
+                    "div", class_="event__awayParticipant"
+                ) or current_match.find(
+                    "div", class_="event__participant--away"
                 )
+
+                home_team = home_element.get_text(strip=True)
+                away_team = away_element.get_text(strip=True)
                 teams_tuple = tuple(sorted((home_team, away_team)))
                 is_starred = (
                     current_match.find(
@@ -206,12 +211,97 @@ def rivalries_finder(daily_matches):
 def star_matches(matches_to_star):
     for fixture in matches_to_star:
         if fixture["star"]:
-            pass
-        else:
-            print(fixture["Home"], "vs", fixture["Away"])
-            driver.find_element(By.ID, fixture["id"]).find_element(
-                By.CSS_SELECTOR, "button[data-testid='wcl-favorite-inactive']"
-            ).click()
+            continue
+
+        print(fixture["Home"], "vs", fixture["Away"])
+
+        match_id = fixture["id"]
+
+        row_selector = f"div[id='{match_id}']"
+        active_selector = (
+            row_selector + " button[data-testid='wcl-favorite-active']"
+        )
+        inactive_selector = (
+            row_selector + " button[data-testid='wcl-favorite-inactive']"
+        )
+
+        for attempt in range(3):
+            try:
+                # Scroll the match into view
+                driver.execute_script(
+                    """
+                    const row = document.getElementById(arguments[0]);
+                    if (row) {
+                        row.scrollIntoView({
+                            block: 'center',
+                            behavior: 'instant'
+                        });
+                    }
+                    """,
+                    match_id,
+                )
+
+                # Wait until the match is inside the viewport
+                WebDriverWait(driver, 10).until(
+                    lambda d: d.execute_script(
+                        """
+                        const row = document.getElementById(arguments[0]);
+                        if (!row) return false;
+
+                        const rect = row.getBoundingClientRect();
+                        return rect.top >= 0 &&
+                               rect.bottom <= window.innerHeight;
+                        """,
+                        match_id,
+                    )
+                )
+
+                # Reacquire the match and hover over it
+                match_element = driver.find_element(
+                    By.CSS_SELECTOR, row_selector
+                )
+
+                ActionChains(driver).move_to_element(match_element).pause(
+                    0.5
+                ).perform()
+
+                # Check the favourite status using fresh DOM searches
+                def get_favorite_status(d):
+                    if d.find_elements(By.CSS_SELECTOR, active_selector):
+                        return "active"
+
+                    if d.find_elements(By.CSS_SELECTOR, inactive_selector):
+                        return "inactive"
+
+                    return False
+
+                status = WebDriverWait(driver, 10).until(get_favorite_status)
+
+                if status == "active":
+                    break
+
+                # Locate and click the inactive favourite button
+                favorite_button = WebDriverWait(driver, 10).until(
+                    EC.element_to_be_clickable(
+                        (By.CSS_SELECTOR, inactive_selector)
+                    )
+                )
+
+                favorite_button.click()
+
+                # Confirm that the match was successfully starred
+                WebDriverWait(driver, 5).until(
+                    lambda d: d.find_elements(By.CSS_SELECTOR, active_selector)
+                )
+
+                break
+
+            except StaleElementReferenceException:
+                if attempt == 2:
+                    print(
+                        f"Could not star {fixture['Home']} vs "
+                        f"{fixture['Away']} after 3 attempts."
+                    )
 
 
 input("Press Enter to Continue...")
