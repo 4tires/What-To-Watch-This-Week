@@ -2,6 +2,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from itertools import chain
 import re
+import time
 from typing import Optional
 
 import pyperclip
@@ -13,7 +14,6 @@ from selenium.common.exceptions import (
     StaleElementReferenceException,
     TimeoutException,
 )
-from selenium.webdriver.common.action_chains import ActionChains
 from selenium.webdriver.common.by import By
 from selenium.webdriver.firefox.service import Service
 from selenium.webdriver.support import expected_conditions as EC
@@ -103,8 +103,12 @@ class Match:
     home_sprite: Optional[str] = None
     away_sprite: Optional[str] = None
     competition_sprite: Optional[str] = None
+    # First-leg result for two-legged ties (existing behaviour).
     home_score: Optional[str] = None
     away_score: Optional[str] = None
+    # Score displayed for the current fixture on Flashscore, if available.
+    current_home_score: Optional[str] = None
+    current_away_score: Optional[str] = None
     bold: bool = False
 
 
@@ -184,14 +188,155 @@ def get_page_state(browser):
     }
 
 
-def get_event_match_ids(browser):
-    """Return IDs for match rows currently rendered by Flashscore."""
+def get_competition_groups(browser):
+    """Return the currently rendered competition sections and their match IDs.
+
+    Flashscore renders a competition header followed by its match rows as
+    sibling elements. Reading the groups in JavaScript avoids Selenium element
+    references becoming stale while the page updates.
+    """
     return browser.execute_script("""
-        return Array.from(
-            document.querySelectorAll("div.event__match"),
-            match => match.id || null
-        ).filter(Boolean);
+        const headers = Array.from(
+            document.querySelectorAll("div.headerLeague__wrapper")
+        );
+
+        return headers.map((header, index) => {
+            const titleWrapper = header.querySelector(
+                "div.headerLeague__titleWrapper"
+            );
+            const competitionLink = titleWrapper
+                ? titleWrapper.querySelector("a.headerLeague__title")
+                : null;
+            const regionElement = titleWrapper
+                ? titleWrapper.querySelector(".headerLeague__category-text")
+                : null;
+
+            const matchIds = [];
+            let sibling = header.nextElementSibling;
+
+            while (
+                sibling &&
+                !sibling.matches("div.headerLeague__wrapper")
+            ) {
+                if (sibling.matches("div.event__match") && sibling.id) {
+                    matchIds.push(sibling.id);
+                }
+                sibling = sibling.nextElementSibling;
+            }
+
+            return {
+                index,
+                competition: competitionLink
+                    ? competitionLink.textContent.trim()
+                    : null,
+                region: regionElement
+                    ? regionElement.textContent.trim()
+                    : null,
+                match_ids: matchIds
+            };
+        });
         """) or []
+
+
+def competition_group_key(group):
+    """Build a stable-enough identity for a competition section."""
+    match_ids = group.get("match_ids") or []
+    first_match_id = match_ids[0] if match_ids else f"index:{group['index']}"
+    return (
+        group.get("region") or "",
+        group.get("competition") or "",
+        first_match_id,
+    )
+
+
+def competition_groups_signature(groups):
+    """Return a comparable snapshot of currently rendered competitions."""
+    return tuple(
+        (
+            group.get("region"),
+            group.get("competition"),
+            tuple(group.get("match_ids") or ()),
+        )
+        for group in groups
+    )
+
+
+def scroll_competition_to_bottom(browser, competition_index):
+    """Scroll to the last currently rendered match in one competition."""
+    return browser.execute_script(
+        """
+        const headers = Array.from(
+            document.querySelectorAll("div.headerLeague__wrapper")
+        );
+        const header = headers[arguments[0]];
+        if (!header) return false;
+
+        let sibling = header.nextElementSibling;
+        let lastMatch = null;
+
+        while (
+            sibling &&
+            !sibling.matches("div.headerLeague__wrapper")
+        ) {
+            if (sibling.matches("div.event__match")) {
+                lastMatch = sibling;
+            }
+            sibling = sibling.nextElementSibling;
+        }
+
+        const target = lastMatch || header;
+        target.scrollIntoView({block: "end", behavior: "instant"});
+        return true;
+        """,
+        competition_index,
+    )
+
+
+def snapshot_competition(browser, competition_index):
+    """Read one competition's current rows as plain HTML strings."""
+    return browser.execute_script(
+        """
+        const headers = Array.from(
+            document.querySelectorAll("div.headerLeague__wrapper")
+        );
+        const header = headers[arguments[0]];
+        if (!header) return null;
+
+        const titleWrapper = header.querySelector(
+            "div.headerLeague__titleWrapper"
+        );
+        const competitionLink = titleWrapper
+            ? titleWrapper.querySelector("a.headerLeague__title")
+            : null;
+        const regionElement = titleWrapper
+            ? titleWrapper.querySelector(".headerLeague__category-text")
+            : null;
+
+        const rows = [];
+        let sibling = header.nextElementSibling;
+
+        while (
+            sibling &&
+            !sibling.matches("div.headerLeague__wrapper")
+        ) {
+            if (sibling.matches("div.event__match") && sibling.id) {
+                rows.push({id: sibling.id, html: sibling.outerHTML});
+            }
+            sibling = sibling.nextElementSibling;
+        }
+
+        return {
+            competition: competitionLink
+                ? competitionLink.textContent.trim()
+                : null,
+            region: regionElement
+                ? regionElement.textContent.trim()
+                : null,
+            rows
+        };
+        """,
+        competition_index,
+    )
 
 
 def get_selected_date_label():
@@ -259,26 +404,6 @@ def fetcher():
         wait.until(page_updated)
 
 
-def get_competition_and_region_for_match(match_div):
-    wrapper = match_div.find_previous(
-        "div", class_="headerLeague__titleWrapper"
-    )
-    if wrapper is None:
-        raise RuntimeError(
-            f"No competition header found for match {match_div.get('id')}"
-        )
-
-    header = wrapper.find("a", class_="headerLeague__title")
-    region = wrapper.find("span", class_="headerLeague__category-text")
-
-    if header is None or region is None:
-        raise RuntimeError(
-            f"Incomplete competition header for match {match_div.get('id')}"
-        )
-
-    return header.get_text(strip=True), region.get_text(strip=True)
-
-
 def needs_round_fetch(competition_name: str) -> bool:
     name_lower = competition_name.lower()
     return any(keyword in name_lower for keyword in ROUND_KEYWORDS)
@@ -338,243 +463,195 @@ def fetch_competition_with_round(match_div, main_window):
             driver.switch_to.window(main_window)
 
 
-def capture_match_row(match_id):
-    """Scroll to and snapshot one row after triggering its hover state.
-
-    The returned data contains plain strings, not Selenium WebElements, so a
-    later Flashscore DOM refresh cannot invalidate the captured match.
-    """
-    for attempt in range(3):
-        try:
-            row_exists = driver.execute_script(
-                """
-                const row = document.getElementById(arguments[0]);
-                if (!row) return false;
-                row.scrollIntoView({block: "center"});
-                return true;
-                """,
-                match_id,
-            )
-            if not row_exists:
-                continue
-
-            row_element = driver.find_element(By.ID, match_id)
-            ActionChains(driver).move_to_element(row_element).pause(
-                0.12
-            ).perform()
-
-            return driver.execute_script(
-                """
-                const row = document.getElementById(arguments[0]);
-                if (!row) return null;
-
-                const favouriteButton = row.querySelector(
-                    "button[data-testid='wcl-favorite-active']"
-                );
-
-                // Find the latest league header that precedes this match row.
-                let precedingHeader = null;
-                const headers = document.querySelectorAll(
-                    "div.headerLeague__titleWrapper"
-                );
-                for (const header of headers) {
-                    const relation = header.compareDocumentPosition(row);
-                    if (relation & Node.DOCUMENT_POSITION_FOLLOWING) {
-                        precedingHeader = header;
-                    } else {
-                        break;
-                    }
-                }
-
-                const competitionLink = precedingHeader
-                    ? precedingHeader.querySelector("a.headerLeague__title")
-                    : null;
-                const regionElement = precedingHeader
-                    ? precedingHeader.querySelector(".headerLeague__category-text")
-                    : null;
-
-                return {
-                    html: row.outerHTML,
-                    isFavourite: Boolean(favouriteButton),
-                    competition: competitionLink
-                        ? competitionLink.textContent.trim()
-                        : null,
-                    region: regionElement
-                        ? regionElement.textContent.trim()
-                        : null
-                };
-                """,
-                match_id,
-            )
-
-        except (StaleElementReferenceException, NoSuchElementException):
-            # Flashscore can replace a row while it is being brought into view.
-            # Reacquire it by ID and try again rather than keeping stale handles.
-            continue
-
-    return None
-
-
-def scroll_past_last_match(match_id):
-    """Move the relevant list beyond its last rendered row to trigger loading."""
-    driver.execute_script(
-        """
-        const lastRow = document.getElementById(arguments[0]);
-        if (!lastRow) return;
-
-        lastRow.scrollIntoView({block: "end"});
-
-        // Prefer the nearest scrollable ancestor containing the fixture list.
-        let scroller = lastRow.parentElement;
-        while (scroller && scroller !== document.body &&
-               scroller !== document.documentElement) {
-            const style = window.getComputedStyle(scroller);
-            const canScroll = scroller.scrollHeight > scroller.clientHeight + 20;
-            const scrollableOverflow =
-                style.overflowY === "auto" || style.overflowY === "scroll";
-            if (canScroll && scrollableOverflow) break;
-            scroller = scroller.parentElement;
-        }
-
-        if (!scroller || scroller === document.body ||
-            scroller === document.documentElement) {
-            scroller = document.scrollingElement;
-        }
-
-        if (scroller) {
-            const step = Math.max(450, (scroller.clientHeight || window.innerHeight) * 0.75);
-            scroller.scrollTop = Math.min(
-                scroller.scrollTop + step,
-                scroller.scrollHeight
-            );
-        }
-        """,
-        match_id,
-    )
-
-
 def get_favourite_matches():
-    """Collect all favourited match rows, including rows loaded while scrolling.
+    """Collect favourited matches by scrolling competition sections.
 
-    Flashscore may lazy-load match rows and only expose their favourite controls
-    when a row is brought into view. This scans the currently rendered rows,
-    scrolls through the list to trigger further loading, and accumulates unique
-    favourited rows by match ID.
+    Instead of bringing every individual fixture into view, this walks through
+    each competition section, scrolls to the end of that section, and snapshots
+    its match rows in one browser-side operation. If scrolling causes another
+    competition or more match rows to load, the new content is processed too.
     """
-    wait.until(EC.presence_of_element_located((By.CLASS_NAME, "event__match")))
+    wait.until(
+        EC.presence_of_element_located(
+            (By.CSS_SELECTOR, "div.headerLeague__wrapper")
+        )
+    )
     date = get_selected_date_label()
     main_window = driver.current_window_handle
 
     favourite_matches_by_id = {}
     scanned_match_ids = set()
-    capture_failures = {}
-    consecutive_empty_passes = 0
-    maximum_passes = 100
+    visited_competitions = set()
+    competition_scan_failures = {}
+    consecutive_stable_passes = 0
+    maximum_iterations = 300
+    maximum_row_batches_per_competition = 20
 
-    for _ in range(maximum_passes):
-        current_match_ids = get_event_match_ids(driver)
-        if not current_match_ids:
+    for _ in range(maximum_iterations):
+        groups = get_competition_groups(driver)
+        if not groups:
             raise RuntimeError(
-                f"No match rows were found while scanning {date}."
+                f"No competition sections were found while scanning {date}."
             )
 
-        new_match_ids = [
-            match_id
-            for match_id in current_match_ids
-            if match_id not in scanned_match_ids
-        ]
+        # Process the next competition that has not been visited, or that now
+        # contains match rows that were loaded after an earlier visit.
+        pending_group = None
+        for group in groups:
+            group_key = competition_group_key(group)
+            has_unscanned_matches = any(
+                match_id not in scanned_match_ids
+                for match_id in (group.get("match_ids") or ())
+            )
+            if group_key not in visited_competitions or has_unscanned_matches:
+                pending_group = group
+                break
 
-        for match_id in new_match_ids:
-            snapshot = capture_match_row(match_id)
+        if pending_group is not None:
+            competition_index = pending_group["index"]
+            expected_competition = pending_group.get("competition")
+            expected_region = pending_group.get("region")
+            previous_ids = set(pending_group.get("match_ids") or ())
+            collected_rows = {}
+            snapshot = None
+
+            try:
+                # Capture before scrolling as well as after it. This protects
+                # against pages that virtualize earlier rows while scrolling.
+                first_snapshot = snapshot_competition(
+                    driver, competition_index
+                )
+                if first_snapshot:
+                    for row in first_snapshot.get("rows", ()):
+                        if row.get("id"):
+                            collected_rows[row["id"]] = row["html"]
+
+                for _ in range(maximum_row_batches_per_competition):
+                    if not scroll_competition_to_bottom(
+                        driver, competition_index
+                    ):
+                        break
+
+                    # Give Flashscore a brief opportunity to append rows for
+                    # this competition before taking the next DOM snapshot.
+                    time.sleep(0.15)
+                    snapshot = snapshot_competition(driver, competition_index)
+                    if not snapshot:
+                        break
+
+                    current_ids = set()
+                    for row in snapshot.get("rows", ()):
+                        row_id = row.get("id")
+                        if row_id:
+                            current_ids.add(row_id)
+                            collected_rows[row_id] = row["html"]
+
+                    newly_loaded_ids = current_ids - previous_ids
+                    previous_ids.update(current_ids)
+                    if not newly_loaded_ids:
+                        break
+
+            except (StaleElementReferenceException, NoSuchElementException):
+                # The JavaScript snapshots do not retain WebElements, but a
+                # page navigation/re-render can still interrupt a browser call.
+                snapshot = None
 
             if snapshot is None:
-                capture_failures[match_id] = (
-                    capture_failures.get(match_id, 0) + 1
+                failure_key = competition_group_key(pending_group)
+                competition_scan_failures[failure_key] = (
+                    competition_scan_failures.get(failure_key, 0) + 1
                 )
-                if capture_failures[match_id] >= 3:
-                    scanned_match_ids.add(match_id)
-                    print(
-                        f"Warning: could not inspect match row {match_id} "
-                        "after 3 scan attempts."
+                if competition_scan_failures[failure_key] >= 3:
+                    raise RuntimeError(
+                        "Could not inspect competition "
+                        f"'{expected_competition}' ({expected_region}) on {date} "
+                        "after 3 attempts."
                     )
                 continue
 
-            scanned_match_ids.add(match_id)
-
-            if not snapshot["isFavourite"]:
-                continue
-
-            competition_name = snapshot["competition"]
-            region_name = snapshot["region"]
-
-            # Fall back to the full live page source if the JavaScript header
-            # lookup could not associate this row with its league section.
-            if not competition_name or not region_name:
-                current_page_soup = BeautifulSoup(
-                    driver.page_source, "html.parser"
-                )
-                current_match = current_page_soup.find(id=match_id)
-                if current_match is not None:
-                    try:
-                        competition_name, region_name = (
-                            get_competition_and_region_for_match(current_match)
-                        )
-                    except RuntimeError:
-                        pass
-
+            competition_name = (
+                snapshot.get("competition") or expected_competition
+            )
+            region_name = snapshot.get("region") or expected_region
             if not competition_name or not region_name:
                 raise RuntimeError(
-                    "Could not identify the competition and region for "
-                    f"favourited match {match_id}. The league header may not "
-                    "be present in Flashscore's current DOM."
+                    "Could not identify the competition and region for a section "
+                    f"on {date} (section index {competition_index})."
                 )
 
-            match_soup = BeautifulSoup(snapshot["html"], "html.parser")
-            match_div = match_soup.find("div", class_="event__match")
-            if match_div is None:
-                print(
-                    f"Warning: match row {match_id} disappeared during capture."
-                )
-                continue
-
-            match_div["data-competition-name"] = competition_name
-            match_div["data-region-name"] = region_name
-            match_div["data-date-day"] = date
-            favourite_matches_by_id[match_id] = match_div
-
-        # Re-read IDs after the batch. Scrolling the last rendered row can
-        # trigger Flashscore to append/render another batch of fixtures.
-        latest_match_ids = get_event_match_ids(driver)
-        if not latest_match_ids:
-            break
-
-        scroll_past_last_match(latest_match_ids[-1])
-
-        try:
-            WebDriverWait(driver, 2).until(
-                lambda browser: any(
-                    match_id not in scanned_match_ids
-                    for match_id in get_event_match_ids(browser)
+            # Mark both the original and refreshed section identities. The
+            # first match can appear only after scrolling on lazy-loaded pages.
+            visited_competitions.add(competition_group_key(pending_group))
+            visited_competitions.add(
+                competition_group_key(
+                    {
+                        "index": competition_index,
+                        "competition": competition_name,
+                        "region": region_name,
+                        "match_ids": list(collected_rows),
+                    }
                 )
             )
-            consecutive_empty_passes = 0
+
+            for match_id, row_html in collected_rows.items():
+                if match_id in scanned_match_ids:
+                    continue
+                scanned_match_ids.add(match_id)
+
+                match_soup = BeautifulSoup(row_html, "html.parser")
+                match_div = match_soup.find("div", class_="event__match")
+                if match_div is None:
+                    print(
+                        f"Warning: match row {match_id} disappeared during capture."
+                    )
+                    continue
+
+                favourite_button = match_div.find(
+                    "button", attrs={"data-testid": "wcl-favorite-active"}
+                )
+                if favourite_button is None:
+                    continue
+
+                match_div["data-competition-name"] = competition_name
+                match_div["data-region-name"] = region_name
+                match_div["data-date-day"] = date
+                favourite_matches_by_id[match_id] = match_div
+
+            consecutive_stable_passes = 0
+            continue
+
+        # All currently known competitions have been visited. Move to the end
+        # of the last competition to trigger loading of further sections.
+        before_signature = competition_groups_signature(groups)
+        last_group = groups[-1]
+        scroll_competition_to_bottom(driver, last_group["index"])
+
+        try:
+            WebDriverWait(driver, 3).until(
+                lambda browser: competition_groups_signature(
+                    get_competition_groups(browser)
+                )
+                != before_signature
+            )
+            consecutive_stable_passes = 0
         except TimeoutException:
-            consecutive_empty_passes += 1
-            if consecutive_empty_passes >= 3:
+            consecutive_stable_passes += 1
+            if consecutive_stable_passes >= 3:
                 break
 
     else:
         print(
-            f"Warning: reached the {maximum_passes}-pass scan limit on {date}."
+            f"Warning: reached the {maximum_iterations}-iteration scan limit on {date}."
         )
 
     print(
-        f"Scanned {len(scanned_match_ids)} match rows on {date}; "
+        f"Scanned {len(visited_competitions)} competition sections and "
+        f"{len(scanned_match_ids)} match rows on {date}; "
         f"found {len(favourite_matches_by_id)} favourited matches."
     )
 
-    # Fetch round names only after collecting the rows, so opening detail tabs
-    # cannot interrupt the lazy-loading scan of the main fixture list.
+    # Fetch round names only after collecting all competition sections, so
+    # opening detail tabs cannot interrupt the main-page scan.
     for match_div in favourite_matches_by_id.values():
         competition_name = match_div["data-competition-name"]
         if needs_round_fetch(competition_name):
@@ -633,21 +710,42 @@ def parser(checked_matches):
         if " (" in away_team:
             away_team = away_team[: away_team.find(" (")]
 
-        # Check if there was a first leg. Keep the existing score orientation.
+        # Check whether Flashscore provides a first-leg result.
+        # The info icon's test ID can change, so identify it by its stable
+        # info-icon class/data-icon. This script uses the English Flashscore page.
+        # Keep the existing home/away score orientation unchanged.
         home_score = None
         away_score = None
 
-        info_icon = fixture.find(
-            "svg", attrs={"data-testid": "wcl-icon-settings-info-rounded"}
+        info_icon = fixture.select_one(
+            ".event__icon--info[aria-label], "
+            "[data-icon='settings_info-rounded'][aria-label]"
         )
 
         if info_icon is not None:
             aria_label = info_icon.get("aria-label", "")
             first_leg = re.search(
-                r"First leg result:\s*(\d+)-(\d+)", aria_label
+                r"First leg result:\s*(\d+)\s*[-–]\s*(\d+)",
+                aria_label,
+                flags=re.IGNORECASE,
             )
             if first_leg is not None:
                 home_score, away_score = first_leg.group(1), first_leg.group(2)
+
+        # Read the score of the current fixture separately from the first-leg
+        # result. Scheduled matches usually contain '-' in these elements.
+        def read_current_score(selector):
+            score_element = fixture.select_one(selector)
+            if score_element is None:
+                return None
+
+            score = score_element.get_text(strip=True)
+            if score in {"", "-", "–", "—"}:
+                return None
+            return score
+
+        current_home_score = read_current_score(".event__score--home")
+        current_away_score = read_current_score(".event__score--away")
 
         # Separate competition from round without splitting hyphenated
         # competition names such as "A-League".
@@ -690,6 +788,8 @@ def parser(checked_matches):
                 round_name=round_name,
                 home_score=home_score,
                 away_score=away_score,
+                current_home_score=current_home_score,
+                current_away_score=current_away_score,
             )
         )
 
@@ -798,13 +898,26 @@ def bold_prompt(parsed_matches):
         print(f"\n--- {day} ---")
 
         for index, fixture in enumerate(fixtures):
+            score_details = []
+            if (
+                fixture.current_home_score is not None
+                and fixture.current_away_score is not None
+            ):
+                score_details.append(
+                    f"Score: {fixture.current_home_score}-"
+                    f"{fixture.current_away_score}"
+                )
             if (
                 fixture.home_score is not None
-                or fixture.away_score is not None
+                and fixture.away_score is not None
             ):
-                score_str = f" ({fixture.home_score}-{fixture.away_score})"
-            else:
-                score_str = ""
+                score_details.append(
+                    f"1st leg: {fixture.home_score}-{fixture.away_score}"
+                )
+
+            score_str = (
+                f" ({'; '.join(score_details)})" if score_details else ""
+            )
 
             print(
                 f"{index} : {fixture.home} vs {fixture.away}"
@@ -891,6 +1004,17 @@ def post_writer(parsed_matches):
                 else fixture.away
             )
             fixture_cell = home_part + fixture_separator + away_part
+
+            # Append the current fixture score without changing the existing
+            # first-leg score presentation or orientation.
+            if (
+                fixture.current_home_score is not None
+                and fixture.current_away_score is not None
+            ):
+                fixture_cell += (
+                    f" [score: {fixture.current_home_score}-"
+                    f"{fixture.current_away_score}]"
+                )
 
             competition_cell = (
                 f"{fixture.competition_sprite} {fixture.competition}"
