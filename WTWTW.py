@@ -675,7 +675,9 @@ def parser(checked_matches):
     for fixture in checked_matches:
         # Match time. Some rows do not expose a time (for example, certain
         # completed or otherwise unusual fixtures), so handle that explicitly.
-        time_element = fixture.find("div", class_="event__time")
+        time_element = fixture.find(
+            "span", attrs={"data-testid": "wcl-stageTime"}
+        )
         if time_element is None:
             match_time = "No time"
         else:
